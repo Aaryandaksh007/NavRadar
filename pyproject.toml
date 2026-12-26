@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "navradar"
+dynamic = ["version"]
+description = "A TUI program to check your repo status."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.0",
+    "rich",
+    "textual",
+    "typer",
+]
+
+[project.scripts]
+navradar = "navradar.cli:app"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[tool.hatch.version]
+path = "src/navradar/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+# Explicit allow-list so local planning notes are never packaged.
+only-include = ["src", "tests", "pyproject.toml", "README.md", "LICENSE"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/navradar"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
