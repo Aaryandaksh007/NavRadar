@@ -12,9 +12,11 @@ from textual.widgets import Static
 
 from navradar import scanner
 from navradar.cli import SortField
-from navradar.config import NavRadarConfig, ScanConfig, StorageConfig, UIConfig
+from navradar.config import HealthConfig, NavRadarConfig, ScanConfig, StorageConfig, UIConfig
 from navradar.models import RepoInfo
 from navradar.tui.app import NavRadarApp
+from navradar.tui.screens.help_modal import HelpModal
+from navradar.tui.widgets.detail_panel import DetailPanel
 from navradar.tui.widgets.filter_bar import FilterBar, FilterMode, SearchInput
 from navradar.tui.widgets.header_bar import HeaderBar
 from navradar.tui.widgets.repo_table import RepoTable
@@ -327,3 +329,157 @@ async def test_keys_before_the_scan_finishes(
         await pilot.press("j", "G", "f", "S")
         release.set()
         assert names(await ready(app, pilot)) == ["alpha"]
+
+
+def detail_text(app: NavRadarApp) -> str:
+    return str(app.query_one("#detail", Static).render())
+
+
+async def test_detail_panel_follows_the_selection(workspace: Path) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(app, pilot)
+        text = detail_text(app)
+        assert "SELECTED: alpha" in text
+        assert "Remote: none" in text
+        assert "Branch: main  ↑0 ↓0" in text
+        assert '"initial commit"' in text
+        assert "Changes: 1 untracked" in text
+        assert "HEALTH CHECKS (1/3)" in text
+        assert "✓ README" in text
+        assert "✗ LICENSE (missing)" in text
+
+        await pilot.press("G")
+        await pilot.pause()
+        assert "SELECTED: gamma" in detail_text(app)
+        assert "Changes" not in detail_text(app)
+
+        await pilot.press("slash", *"zzz")
+        await pilot.pause()
+        assert "No repository selected." in detail_text(app)
+
+
+async def test_detail_panel_lists_artifacts_and_errors(tmp_path: Path) -> None:
+    broken = tmp_path / "ws" / "broken"
+    (broken / ".git").mkdir(parents=True)
+    (broken / "dist").mkdir()
+    (broken / "dist" / "out.js").write_text("x" * 5000)
+    config = NavRadarConfig(health=HealthConfig(require_license=False))
+    app = NavRadarApp([tmp_path / "ws"], config)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(app, pilot)
+        text = detail_text(app)
+        assert "Error: git status failed" in text
+        assert re.search(r"dist: +[\d.]+ KB", text)
+        assert "HEALTH CHECKS (0/2)" in text
+        assert "- LICENSE (not required)" in text
+
+
+async def test_enter_toggles_the_detail_panel(workspace: Path) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        table = await ready(app, pilot)
+        panel = app.query_one(DetailPanel)
+        assert panel.display
+        width = table.size.width
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not panel.display
+        assert table.size.width > width
+        await pilot.press("enter")
+        await pilot.pause()
+        assert panel.display
+
+
+async def test_detail_panel_can_start_hidden(workspace: Path) -> None:
+    app = table_app(workspace, UIConfig(show_detail_panel=False))
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(app, pilot)
+        assert not app.query_one(DetailPanel).display
+
+
+async def test_table_fits_beside_the_panel_at_minimum_width(workspace: Path) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=(100, 28)) as pilot:
+        table = await ready(app, pilot)
+        labels = [str(column.label) for column in table.columns.values()]
+        assert labels == ["", "REPO", "BRANCH", "STATUS", "SIZE", "LAST COMMIT"]
+        total = sum(column.get_render_width(table) for column in table.columns.values())
+        assert total == table.scrollable_content_region.width
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(table.columns) == 7
+
+
+async def test_help_modal(workspace: Path) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        table = await ready(app, pilot)
+        for closing_key in ("question_mark", "escape"):
+            await pilot.press("question_mark")
+            await pilot.pause()
+            assert isinstance(app.screen, HelpModal)
+            await pilot.press("f", "j", "s")  # shortcuts do nothing behind the help
+            await pilot.press(closing_key)
+            await pilot.pause()
+            assert not isinstance(app.screen, HelpModal)
+            assert app.focused is table
+            assert selected(table) == "alpha"
+            assert app.query_one(FilterBar).mode is FilterMode.ALL
+
+
+@pytest.mark.parametrize("key", ["q", "ctrl+c"])
+async def test_quit_from_the_help(workspace: Path, key: str) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        await ready(app, pilot)
+        await pilot.press("question_mark", key)
+        await pilot.pause()
+        assert not app.is_running
+
+
+async def test_rescan_bypasses_the_cache_and_keeps_the_view(workspace: Path) -> None:
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        table = await ready(app, pilot)
+        await pilot.press("G")
+        (workspace / "gamma" / "new.txt").write_text("x")  # not noticed by the cache
+        await pilot.press("r")
+        await ready(app, pilot)
+        assert app.summary is not None
+        assert not any(repo.from_cache for repo in app.summary.repos)
+        assert app.summary.dirty_repos == 2
+        assert selected(table) == "gamma"
+        assert "Changes: 1 untracked" in detail_text(app)
+
+
+async def test_ui_stays_usable_during_a_rescan(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+    scans: list[int] = []
+    real = scanner.discover_repos
+
+    app = table_app(workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        table = await ready(app, pilot)
+
+        def slow_discover(*args: object, **kwargs: object) -> list[Path]:
+            scans.append(1)
+            release.wait(5)
+            return real([workspace])
+
+        monkeypatch.setattr(scanner, "discover_repos", slow_discover)
+        await pilot.press("r", "r", "j")  # the second "r" is ignored
+        assert table.row_count == 4
+        assert selected(table) == "beta"
+        # The result arrives while the help is open.
+        await pilot.press("question_mark")
+        release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(scans) == 1
+        assert selected(table) == "beta"
+        assert "Scanned" in header_text(app)
