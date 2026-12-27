@@ -10,10 +10,12 @@ import pytest
 from conftest import GitRepoFactory
 from typer.testing import CliRunner
 
-from navradar import __version__
+from navradar import __version__, cli
 from navradar.cli import app, format_age, format_size
+from navradar.config import NavRadarConfig
 from navradar.models import ScanSummary
 from navradar.paths import get_cache_db_path, get_config_file
+from navradar.tui.app import NavRadarApp
 
 runner = CliRunner()
 
@@ -35,6 +37,23 @@ def root(git_repo_factory: GitRepoFactory) -> Path:
     git_repo_factory("ws/gamma", commit=False)
     (alpha / "new.txt").write_text("x")
     return alpha.parent
+
+
+@pytest.fixture
+def launches(monkeypatch: pytest.MonkeyPatch) -> list[NavRadarApp]:
+    """Pretend to be in a terminal and record dashboard launches."""
+    apps: list[NavRadarApp] = []
+
+    class Terminal:
+        def isatty(self) -> bool:
+            return True
+
+    class FakeSys:
+        stdin = stdout = Terminal()
+
+    monkeypatch.setattr(cli, "sys", FakeSys)
+    monkeypatch.setattr(NavRadarApp, "run", lambda self: apps.append(self))
+    return apps
 
 
 def scan_json(*args: str) -> ScanSummary:
@@ -240,3 +259,65 @@ def test_format_age(age: timedelta, expected: str) -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     assert format_age(now - age, now) == expected
     assert format_age(None) == "never"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["{root}", "--no-cache", "-d", "2"],
+        ["--no-cache", "--max-depth", "2", "{root}"],
+        ["--max-depth=2", "{root}", "--no-cache"],
+    ],
+)
+def test_default_command_launches_the_dashboard(
+    root: Path, launches: list[NavRadarApp], args: list[str]
+) -> None:
+    result = runner.invoke(app, [arg.format(root=root) for arg in args])
+    assert result.exit_code == 0, result.output
+    (launched,) = launches
+    assert launched._roots == [root]
+    assert launched._config.scan.max_depth == 2
+    assert not launched._use_cache
+
+
+def test_dashboard_defaults(launches: list[NavRadarApp]) -> None:
+    assert runner.invoke(app, []).exit_code == 0
+    (launched,) = launches
+    assert launched._roots == [Path(".")]
+    assert launched._config == NavRadarConfig()
+    assert launched._use_cache
+
+
+def test_dashboard_accepts_several_roots(root: Path, launches: list[NavRadarApp]) -> None:
+    paths = [root / "alpha", root / "Beta"]
+    assert runner.invoke(app, [str(path) for path in paths]).exit_code == 0
+    assert launches[0]._roots == paths
+
+
+def test_command_names_win_over_directories(
+    root: Path, launches: list[NavRadarApp], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (root / "scan").mkdir()
+    monkeypatch.chdir(root)
+    assert "3 repos" in runner.invoke(app, ["scan"]).stdout
+    assert launches == []
+    assert runner.invoke(app, ["./scan"]).exit_code == 0
+    assert launches[0]._roots == [Path("scan")]
+
+
+@pytest.mark.parametrize("args", [["no-such-command"], ["--no-cache", "scan"], ["-d", "2", "scan"]])
+def test_bad_root_invocations_exit_2(launches: list[NavRadarApp], args: list[str]) -> None:
+    assert runner.invoke(app, args).exit_code == 2
+    assert launches == []
+
+
+def test_dashboard_needs_a_terminal() -> None:
+    result = runner.invoke(app, [])
+    assert result.exit_code == 1
+    assert "navradar scan" in result.stderr
+
+
+def test_help_lists_commands_and_dashboard_options() -> None:
+    output = runner.invoke(app, ["--help"]).stdout
+    for text in ("scan", "cache", "--no-cache", "--version", "interactive dashboard"):
+        assert text in output

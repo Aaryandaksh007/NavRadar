@@ -1,6 +1,7 @@
 """Command-line interface."""
 
 import sqlite3
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -13,11 +14,12 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
 from rich.table import Table
 from rich.text import Text
+from typer.core import TyperGroup
 
 from navradar import __version__
 from navradar.cache import CacheStats, ScanCache
 from navradar.config import ConfigError, NavRadarConfig, load_config
-from navradar.git_inspector import GitNotFoundError
+from navradar.git_inspector import GitNotFoundError, ensure_git_available
 from navradar.models import RepoInfo, RepoState, ScanSummary
 from navradar.paths import get_cache_db_path
 from navradar.scanner import scan_workspace
@@ -29,10 +31,56 @@ GREEN = "#3fb950"
 YELLOW = "#d29922"
 RED = "#f85149"
 MUTED = "#8b949e"
+ACCENT = "#58a6ff"
+FOREGROUND = "#e6edf3"
+BACKGROUND = "#0d1117"
+BORDER = "#30363d"
+
+
+class _RootGroup(TyperGroup):
+    """Accept both ``navradar [ROOT_PATHS]...`` and ``navradar COMMAND``.
+
+    A variadic argument on a group normally swallows the command name, so the
+    arguments are left out of parsing when a command is being called.
+    """
+
+    _CALLS_COMMAND = "navradar.calls_command"
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if self._first_positional(args) in self.commands:
+            ctx.meta[self._CALLS_COMMAND] = True
+        else:
+            # Allow options after the paths, as in "navradar ~/dev --no-cache".
+            ctx.allow_interspersed_args = True
+        return super().parse_args(ctx, args)
+
+    def get_params(self, ctx: Any) -> list[Any]:
+        params = super().get_params(ctx)
+        if ctx.meta.get(self._CALLS_COMMAND):
+            return [param for param in params if param.param_type_name != "argument"]
+        return params
+
+    def _first_positional(self, args: list[str]) -> str | None:
+        takes_value = {
+            name
+            for param in self.params
+            if param.param_type_name == "option" and not getattr(param, "is_flag", False)
+            for name in param.opts
+        }
+        remaining = iter(args)
+        for arg in remaining:
+            if arg == "--":
+                return None
+            if not arg.startswith("-"):
+                return arg
+            if arg in takes_value:
+                next(remaining, None)
+        return None
+
 
 app = typer.Typer(
     name="navradar",
-    help="Scan local directories for Git repositories and report their state.",
+    cls=_RootGroup,
     add_completion=False,
     pretty_exceptions_show_locals=False,
 )
@@ -168,9 +216,33 @@ def _print_version(requested: bool) -> None:
         raise typer.Exit
 
 
+RootPaths = Annotated[
+    list[Path] | None,
+    typer.Argument(
+        exists=True,
+        file_okay=False,
+        help="Directories to scan. Defaults to scan.roots from the config, or '.'.",
+    ),
+]
+MaxDepth = Annotated[
+    int | None,
+    typer.Option("--max-depth", "-d", min=0, help="Maximum depth. Defaults to the config, or 4."),
+]
+NoCache = Annotated[
+    bool, typer.Option("--no-cache", help="Ignore cached entries and rescan everything.")
+]
+ConfigPath = Annotated[
+    Path | None, typer.Option("--config", "-c", help="Path to a TOML config file.")
+]
+
+
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
+    root_paths: RootPaths = None,
+    max_depth: MaxDepth = None,
+    no_cache: NoCache = False,
+    config_path: ConfigPath = None,
     version: Annotated[
         bool,
         typer.Option(
@@ -182,29 +254,35 @@ def main(
         ),
     ] = False,
 ) -> None:
-    if ctx.invoked_subcommand is None:
-        typer.echo(ctx.get_help())
+    """Scan local directories for Git repositories and report their state.
+
+    Without a command, this opens the interactive dashboard.
+    """
+    if ctx.invoked_subcommand is not None:
+        if max_depth is not None or no_cache or config_path is not None:
+            ctx.fail(f"options must come after the command: navradar {ctx.invoked_subcommand} ...")
+        return
+
+    config = _load_config(config_path, max_depth)
+    roots = _resolve_roots(root_paths, config)
+    try:
+        ensure_git_available()
+    except GitNotFoundError as exc:
+        _fail(str(exc))
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        _fail("the dashboard needs a terminal; use 'navradar scan' instead")
+
+    # Imported here because the TUI uses this module, and to keep commands fast.
+    from navradar.tui.app import NavRadarApp
+
+    NavRadarApp(roots, config, use_cache=not no_cache).run()
 
 
 @app.command()
 def scan(
-    root_paths: Annotated[
-        list[Path] | None,
-        typer.Argument(
-            exists=True,
-            file_okay=False,
-            help="Directories to scan. Defaults to scan.roots from the config, or '.'.",
-        ),
-    ] = None,
-    max_depth: Annotated[
-        int | None,
-        typer.Option(
-            "--max-depth", "-d", min=0, help="Maximum depth. Defaults to the config, or 4."
-        ),
-    ] = None,
-    no_cache: Annotated[
-        bool, typer.Option("--no-cache", help="Ignore cached entries and rescan everything.")
-    ] = False,
+    root_paths: RootPaths = None,
+    max_depth: MaxDepth = None,
+    no_cache: NoCache = False,
     dirty_only: Annotated[
         bool,
         typer.Option("--dirty-only", help="Show only repos with changes or untracked files."),
@@ -214,9 +292,7 @@ def scan(
     as_json: Annotated[
         bool, typer.Option("--json", help="Print the scan summary as JSON.")
     ] = False,
-    config_path: Annotated[
-        Path | None, typer.Option("--config", "-c", help="Path to a TOML config file.")
-    ] = None,
+    config_path: ConfigPath = None,
 ) -> None:
     """Scan for repositories and print a table or JSON.
 

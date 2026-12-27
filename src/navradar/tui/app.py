@@ -1,0 +1,111 @@
+"""The NavRadar Textual application."""
+
+from pathlib import Path
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.message import Message
+from textual.theme import Theme
+from textual.widgets import Footer, Static
+from textual.worker import get_current_worker
+
+from navradar.cli import ACCENT, BACKGROUND, BORDER, FOREGROUND, GREEN, MUTED, RED, YELLOW
+from navradar.config import NavRadarConfig
+from navradar.models import ScanSummary
+from navradar.scanner import scan_workspace
+from navradar.tui.widgets.header_bar import HeaderBar
+
+THEME = Theme(
+    name="navradar",
+    primary=ACCENT,
+    accent=ACCENT,
+    success=GREEN,
+    warning=YELLOW,
+    error=RED,
+    foreground=FOREGROUND,
+    background=BACKGROUND,
+    surface=BACKGROUND,
+    panel=BACKGROUND,
+    variables={
+        "border": BORDER,
+        "text-muted": MUTED,
+        "footer-key-foreground": ACCENT,
+        "footer-description-foreground": MUTED,
+    },
+)
+
+
+class ScanProgressed(Message):
+    def __init__(self, done: int, total: int) -> None:
+        super().__init__()
+        self.done = done
+        self.total = total
+
+
+class ScanFinished(Message):
+    def __init__(self, summary: ScanSummary) -> None:
+        super().__init__()
+        self.summary = summary
+
+
+class _ScanCancelled(Exception):
+    """Raised inside a running scan to abandon it."""
+
+
+class NavRadarApp(App[None]):
+    TITLE = "NavRadar"
+    CSS_PATH = "styles.tcss"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        # Textual's own ctrl+c binding only shows a hint on how to quit.
+        Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
+    ]
+
+    def __init__(self, roots: list[Path], config: NavRadarConfig, use_cache: bool = True) -> None:
+        super().__init__()
+        self._roots = roots
+        self._config = config
+        self._use_cache = use_cache
+        self.summary: ScanSummary | None = None
+
+    def compose(self) -> ComposeResult:
+        yield HeaderBar()
+        yield Static("Scanning...", id="body")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.register_theme(THEME)
+        self.theme = THEME.name
+        self._scan(self._use_cache)
+
+    @work(thread=True, exclusive=True)
+    def _scan(self, use_cache: bool) -> None:
+        worker = get_current_worker()
+
+        def on_progress(done: int, total: int) -> None:
+            # Without this, quitting would wait for the whole scan to finish.
+            if worker.is_cancelled:
+                raise _ScanCancelled
+            self.post_message(ScanProgressed(done, total))
+
+        try:
+            summary = scan_workspace(
+                self._roots, self._config, use_cache=use_cache, on_progress=on_progress
+            )
+        except _ScanCancelled:
+            return
+        if not worker.is_cancelled:
+            self.post_message(ScanFinished(summary))
+
+    def on_scan_progressed(self, message: ScanProgressed) -> None:
+        self.query_one(HeaderBar).show_progress(message.done, message.total)
+
+    def on_scan_finished(self, message: ScanFinished) -> None:
+        self.summary = message.summary
+        self.query_one(HeaderBar).show_summary(message.summary)
+        found = message.summary.total_repos > 0
+        self.query_one("#body", Static).update(
+            "Scan complete." if found else "No Git repositories found."
+        )

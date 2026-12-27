@@ -1,0 +1,26 @@
+/* Colors come from the "navradar" theme in app.py. */
+
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+HeaderBar {
+    dock: top;
+    height: 3;
+    padding: 0 1;
+    border: solid $border;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#body {
+    height: 1fr;
+    border: solid $border;
+    content-align: center middle;
+    color: $text-muted;
+}
+
+Footer {
+    background: $background;
+}
