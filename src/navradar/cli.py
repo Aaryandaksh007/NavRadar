@@ -1,0 +1,317 @@
+"""Command-line interface."""
+
+import sqlite3
+from collections.abc import Callable
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any, NoReturn
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
+from rich.table import Table
+from rich.text import Text
+
+from navradar import __version__
+from navradar.cache import CacheStats, ScanCache
+from navradar.config import ConfigError, NavRadarConfig, load_config
+from navradar.git_inspector import GitNotFoundError
+from navradar.models import RepoInfo, RepoState, ScanSummary
+from navradar.paths import get_cache_db_path
+from navradar.scanner import scan_workspace
+
+EXIT_RUNTIME_ERROR = 1
+EXIT_USAGE_ERROR = 2
+
+GREEN = "#3fb950"
+YELLOW = "#d29922"
+RED = "#f85149"
+MUTED = "#8b949e"
+
+app = typer.Typer(
+    name="navradar",
+    help="Scan local directories for Git repositories and report their state.",
+    add_completion=False,
+    pretty_exceptions_show_locals=False,
+)
+cache_app = typer.Typer(help="Inspect or clear the scan cache.", no_args_is_help=True)
+app.add_typer(cache_app, name="cache")
+
+
+class SortField(StrEnum):
+    NAME = "name"
+    SIZE = "size"
+    MODIFIED = "modified"
+    HEALTH = "health"
+    STATUS = "status"
+
+
+# --- Formatting -------------------------------------------------------------
+
+
+def format_size(size: int) -> str:
+    """Format bytes with three significant digits, such as ``1.42 GB``."""
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    unit = "B"
+    for unit in ("KB", "MB", "GB", "TB"):  # noqa: B007 - used after the loop
+        value /= 1024
+        if value < 1024:
+            break
+    decimals = 2 if value < 10 else 1 if value < 100 else 0
+    return f"{value:.{decimals}f} {unit}"
+
+
+def format_age(moment: datetime | None, now: datetime | None = None) -> str:
+    """Format a time relative to now, such as ``3d ago``."""
+    if moment is None:
+        return "never"
+    seconds = ((now or datetime.now(UTC)) - moment).total_seconds()
+    if seconds < 60:
+        return "just now"
+    for size, suffix in ((365 * 86400, "y"), (30 * 86400, "mo"), (86400, "d"), (3600, "h")):
+        if seconds >= size:
+            return f"{int(seconds // size)}{suffix} ago"
+    return f"{int(seconds // 60)}m ago"
+
+
+def status_label(repo: RepoInfo) -> str:
+    """Return the status shown to users. ``DIRTY*`` means untracked files."""
+    if repo.git.state in (RepoState.ERROR, RepoState.BARE):
+        return repo.git.state.value.upper()
+    if not repo.git.is_dirty:
+        return "CLEAN"
+    return "DIRTY*" if repo.git.untracked_count else "DIRTY"
+
+
+def branch_label(repo: RepoInfo) -> str:
+    """Return the branch name, or ``@<sha>`` for a detached HEAD."""
+    if repo.git.branch is not None:
+        return repo.git.branch
+    return f"@{repo.git.commit_hash}" if repo.git.commit_hash else "-"
+
+
+def sort_repos(repos: list[RepoInfo], field: SortField, descending: bool = False) -> list[RepoInfo]:
+    """Sort repositories, with ties always in ascending name order."""
+    never = datetime.min.replace(tzinfo=UTC)
+    keys: dict[SortField, Callable[[RepoInfo], Any]] = {
+        SortField.NAME: lambda repo: repo.name.casefold(),
+        SortField.SIZE: lambda repo: repo.disk.total_bytes,
+        SortField.MODIFIED: lambda repo: repo.git.last_commit_at or never,
+        SortField.HEALTH: lambda repo: repo.health.score,
+        SortField.STATUS: status_label,
+    }
+    by_name = sorted(repos, key=lambda repo: (repo.name.casefold(), str(repo.path)))
+    return sorted(by_name, key=keys[field], reverse=descending)
+
+
+# --- Shared command steps ---------------------------------------------------
+
+
+def _fail(message: str, code: int = EXIT_RUNTIME_ERROR) -> NoReturn:
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code)
+
+
+def _load_config(path: Path | None, max_depth: int | None) -> NavRadarConfig:
+    try:
+        config = load_config(path)
+    except ConfigError as exc:
+        _fail(str(exc))
+    if max_depth is None:
+        return config
+    scan = config.scan.model_copy(update={"max_depth": max_depth})
+    return config.model_copy(update={"scan": scan})
+
+
+def _resolve_roots(arguments: list[Path] | None, config: NavRadarConfig) -> list[Path]:
+    """Return the roots to scan. Paths given as arguments are already validated."""
+    if arguments:
+        return arguments
+    existing = [root for root in config.scan.roots if root.is_dir()]
+    missing = [str(root) for root in config.scan.roots if root not in existing]
+    if not existing:
+        _fail(f"no configured scan root exists: {', '.join(missing)}", EXIT_USAGE_ERROR)
+    for root in missing:
+        typer.echo(f"Warning: skipping missing scan root {root}", err=True)
+    return existing
+
+
+def _run_scan(roots: list[Path], config: NavRadarConfig, use_cache: bool) -> ScanSummary:
+    """Scan with a progress bar on stderr, shown only in a terminal."""
+    console = Console(stderr=True)
+    columns = (TextColumn("Scanning"), BarColumn(), MofNCompleteColumn())
+    try:
+        with Progress(
+            *columns, console=console, transient=True, disable=not console.is_terminal
+        ) as progress:
+            task = progress.add_task("scan", total=None)
+            return scan_workspace(
+                roots,
+                config,
+                use_cache=use_cache,
+                on_progress=lambda done, total: progress.update(task, completed=done, total=total),
+            )
+    except GitNotFoundError as exc:
+        _fail(str(exc))
+
+
+# --- Commands ---------------------------------------------------------------
+
+
+def _print_version(requested: bool) -> None:
+    if requested:
+        typer.echo(f"navradar {__version__}")
+        raise typer.Exit
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_print_version,
+            is_eager=True,
+            help="Print the version and exit.",
+        ),
+    ] = False,
+) -> None:
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+
+
+@app.command()
+def scan(
+    root_paths: Annotated[
+        list[Path] | None,
+        typer.Argument(
+            exists=True,
+            file_okay=False,
+            help="Directories to scan. Defaults to scan.roots from the config, or '.'.",
+        ),
+    ] = None,
+    max_depth: Annotated[
+        int | None,
+        typer.Option(
+            "--max-depth", "-d", min=0, help="Maximum depth. Defaults to the config, or 4."
+        ),
+    ] = None,
+    no_cache: Annotated[
+        bool, typer.Option("--no-cache", help="Ignore cached entries and rescan everything.")
+    ] = False,
+    dirty_only: Annotated[
+        bool,
+        typer.Option("--dirty-only", help="Show only repos with changes or untracked files."),
+    ] = False,
+    sort: Annotated[SortField, typer.Option("--sort", "-s", help="Sort field.")] = SortField.NAME,
+    desc: Annotated[bool, typer.Option("--desc", help="Reverse the sort order.")] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the scan summary as JSON.")
+    ] = False,
+    config_path: Annotated[
+        Path | None, typer.Option("--config", "-c", help="Path to a TOML config file.")
+    ] = None,
+) -> None:
+    """Scan for repositories and print a table or JSON.
+
+    --dirty-only limits the listed repositories. The totals always describe the
+    whole scan.
+    """
+    config = _load_config(config_path, max_depth)
+    summary = _run_scan(_resolve_roots(root_paths, config), config, use_cache=not no_cache)
+    repos = [repo for repo in summary.repos if repo.git.is_dirty or not dirty_only]
+    summary = summary.model_copy(update={"repos": sort_repos(repos, sort, desc)})
+    if as_json:
+        typer.echo(summary.model_dump_json(indent=2))
+    else:
+        _print_summary(summary)
+
+
+def _print_summary(summary: ScanSummary) -> None:
+    console = Console()
+    if summary.total_repos == 0:
+        console.print("No Git repositories found.")
+        return
+    if summary.repos:
+        console.print(_build_table(summary.repos))
+    else:
+        console.print("No repositories with uncommitted changes.")
+    noun = "repo" if summary.total_repos == 1 else "repos"
+    console.print(
+        f"{summary.total_repos} {noun} | {summary.dirty_repos} dirty | "
+        f"{format_size(summary.total_bytes)} total | health {summary.average_health:.0f}% | "
+        f"{summary.duration_ms / 1000:.2f}s",
+        style=MUTED,
+        highlight=False,
+    )
+
+
+def _build_table(repos: list[RepoInfo]) -> Table:
+    table = Table(box=box.SIMPLE_HEAD, pad_edge=False)
+    table.add_column("REPO", overflow="fold")
+    table.add_column("BRANCH", overflow="fold")
+    table.add_column("STATUS", no_wrap=True)
+    table.add_column("↑↓", no_wrap=True, justify="right")
+    table.add_column("SIZE", no_wrap=True, justify="right")
+    table.add_column("LAST COMMIT", no_wrap=True, justify="right")
+    table.add_column("HEALTH", no_wrap=True, justify="right")
+    status_styles = {"CLEAN": GREEN, "BARE": MUTED, "ERROR": RED}
+    for repo in repos:
+        status = status_label(repo)
+        score = repo.health.score
+        git = repo.git
+        # Text, unlike str, is not parsed for markup such as "[red]".
+        table.add_row(
+            Text(repo.name),
+            Text(branch_label(repo)),
+            Text(status, style=status_styles.get(status, YELLOW)),
+            Text(f"↑{git.ahead} ↓{git.behind}")
+            if git.ahead or git.behind
+            else Text("·", style=MUTED),
+            Text(format_size(repo.disk.total_bytes)),
+            Text(format_age(git.last_commit_at)),
+            Text(f"{score}%", style=GREEN if score == 100 else YELLOW if score >= 50 else RED),
+        )
+    return table
+
+
+@cache_app.command("status")
+def cache_status() -> None:
+    """Show the location, size and contents of the cache."""
+    db_path = get_cache_db_path()
+    # Opening the cache would create it, so an absent one is reported as empty.
+    stats = CacheStats(db_path=db_path, size_bytes=0, repo_count=0)
+    if db_path.exists():
+        try:
+            with ScanCache(db_path) as cache:
+                stats = cache.get_stats()
+        except (OSError, sqlite3.Error) as exc:
+            _fail(f"cannot read cache {db_path}: {exc}")
+    last_scan = stats.last_scan_at
+    typer.echo(f"Database:     {stats.db_path}")
+    typer.echo(f"Size:         {format_size(stats.size_bytes)}")
+    typer.echo(f"Cached repos: {stats.repo_count}")
+    typer.echo(
+        "Last scan:    "
+        + (f"{last_scan.astimezone():%Y-%m-%d %H:%M:%S}" if last_scan is not None else "never")
+    )
+
+
+@cache_app.command("clear")
+def cache_clear() -> None:
+    """Remove all cached scan results."""
+    db_path = get_cache_db_path()
+    removed = 0
+    if db_path.exists():
+        try:
+            with ScanCache(db_path) as cache:
+                removed = cache.clear()
+        except (OSError, sqlite3.Error) as exc:
+            _fail(f"cannot clear cache {db_path}: {exc}")
+    typer.echo(f"Removed {removed} cached {'repo' if removed == 1 else 'repos'}.")
