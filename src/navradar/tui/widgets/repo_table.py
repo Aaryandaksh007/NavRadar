@@ -20,15 +20,17 @@ from navradar.cli import (
 from navradar.models import RepoInfo
 
 _STATUS_COLORS = {"CLEAN": GREEN, "BARE": MUTED, "ERROR": RED}
-# Label, width and alignment. The width of None is filled with the free space.
-_COLUMNS: tuple[tuple[str, int | None, bool], ...] = (
-    ("", 2, False),  # health
-    ("REPO", None, False),
-    ("BRANCH", 16, False),
-    ("STATUS", 10, False),
-    ("↑↓", 7, True),
-    ("SIZE", 9, True),
-    ("LAST COMMIT", 11, True),
+# Marks the column that takes up the free space.
+_FILL = -1
+# Label, width, width in a narrow table (0 hides the column) and right alignment.
+_COLUMNS = (
+    ("", 2, 2, False),  # health
+    ("REPO", _FILL, _FILL, False),
+    ("BRANCH", 16, 10, False),
+    ("STATUS", 10, 6, False),
+    ("↑↓", 7, 0, True),  # the detail panel shows this as well
+    ("SIZE", 9, 7, True),
+    ("LAST COMMIT", 11, 11, True),
 )
 _MIN_REPO_WIDTH = 12
 
@@ -37,6 +39,7 @@ class RepoTable(DataTable[Text]):
     """Repositories, one per row, with vim-style navigation."""
 
     BINDINGS = [
+        Binding("enter", "app.toggle_detail", "Detail"),
         Binding("j", "cursor_down", "Down"),
         Binding("k", "cursor_up", "Up"),
         Binding("g,home", "first_row", "First", show=False),
@@ -69,22 +72,30 @@ class RepoTable(DataTable[Text]):
 
     def _rebuild(self, selected: Path | None) -> None:
         self._built_width = self.scrollable_content_region.width
-        padding = 2 * self.cell_padding * len(_COLUMNS)
-        fixed = sum(width for _, width, _ in _COLUMNS if width is not None)
-        repo_width = max(_MIN_REPO_WIDTH, self._built_width - fixed - padding)
+        widths = [width for _, width, _, _ in _COLUMNS]
+        if self._free_width(widths) < _MIN_REPO_WIDTH:
+            widths = [narrow for _, _, narrow, _ in _COLUMNS]
+        repo_width = max(_MIN_REPO_WIDTH, self._free_width(widths))
 
         self.clear(columns=True)
-        for label, width, right in _COLUMNS:
-            self.add_column(
-                Text(label, justify="right" if right else "left"),
-                width=repo_width if width is None else width,
-            )
+        for (label, _, _, right), width in zip(_COLUMNS, widths, strict=True):
+            if width:
+                self.add_column(
+                    Text(label, justify="right" if right else "left"),
+                    width=repo_width if width == _FILL else width,
+                )
         cursor = 0
         for index, repo in enumerate(self._repos):
-            self.add_row(*_cells(repo), key=str(repo.path))
+            cells = zip(_cells(repo), widths, strict=True)
+            self.add_row(*(cell for cell, width in cells if width), key=str(repo.path))
             if repo.path == selected:
                 cursor = index
         self.move_cursor(row=cursor)
+
+    def _free_width(self, widths: list[int]) -> int:
+        shown = [width for width in widths if width]
+        fixed = sum(width for width in shown if width != _FILL)
+        return self._built_width - fixed - 2 * self.cell_padding * len(shown)
 
     def action_first_row(self) -> None:
         self.move_cursor(row=0)
