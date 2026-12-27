@@ -10,11 +10,24 @@ from textual.theme import Theme
 from textual.widgets import Footer, Static
 from textual.worker import get_current_worker
 
-from navradar.cli import ACCENT, BACKGROUND, BORDER, FOREGROUND, GREEN, MUTED, RED, YELLOW
+from navradar.cli import (
+    ACCENT,
+    BACKGROUND,
+    BORDER,
+    FOREGROUND,
+    GREEN,
+    MUTED,
+    RED,
+    YELLOW,
+    SortField,
+    sort_repos,
+)
 from navradar.config import NavRadarConfig
 from navradar.models import ScanSummary
 from navradar.scanner import scan_workspace
+from navradar.tui.widgets.filter_bar import FilterBar, FilterMode
 from navradar.tui.widgets.header_bar import HeaderBar
+from navradar.tui.widgets.repo_table import RepoTable
 
 THEME = Theme(
     name="navradar",
@@ -58,6 +71,14 @@ class NavRadarApp(App[None]):
     CSS_PATH = "styles.tcss"
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
+        Binding("slash", "search", "Search", key_display="/"),
+        Binding("f", "cycle_filter", "Filter"),
+        Binding("a", "set_filter('all')", "All", show=False),
+        Binding("d", "set_filter('dirty')", "Dirty", show=False),
+        Binding("u", "set_filter('unhealthy')", "Unhealthy", show=False),
+        Binding("h", "set_filter('heavy')", "Heavy", show=False),
+        Binding("s", "cycle_sort", "Sort"),
+        Binding("S", "toggle_sort_direction", "Reverse", key_display="S"),
         Binding("q", "quit", "Quit"),
         # Textual's own ctrl+c binding only shows a hint on how to quit.
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
@@ -68,16 +89,22 @@ class NavRadarApp(App[None]):
         self._roots = roots
         self._config = config
         self._use_cache = use_cache
+        self._sort_field = SortField(config.ui.default_sort)
+        self._sort_descending = config.ui.sort_descending
         self.summary: ScanSummary | None = None
 
     def compose(self) -> ComposeResult:
         yield HeaderBar()
-        yield Static("Scanning...", id="body")
+        yield FilterBar(self._config.storage.heavy_threshold_mb)
+        yield Static("Scanning...", id="message")
+        yield RepoTable()
         yield Footer()
 
     def on_mount(self) -> None:
         self.register_theme(THEME)
         self.theme = THEME.name
+        self.query_one(RepoTable).focus()
+        self._show_sort_order()
         self._scan(self._use_cache)
 
     @work(thread=True, exclusive=True)
@@ -105,7 +132,48 @@ class NavRadarApp(App[None]):
     def on_scan_finished(self, message: ScanFinished) -> None:
         self.summary = message.summary
         self.query_one(HeaderBar).show_summary(message.summary)
-        found = message.summary.total_repos > 0
-        self.query_one("#body", Static).update(
-            "Scan complete." if found else "No Git repositories found."
+        self._refresh_table()
+
+    def on_filter_bar_changed(self) -> None:
+        self._refresh_table()
+
+    def on_search_input_left(self) -> None:
+        self.query_one(RepoTable).focus()
+
+    def action_search(self) -> None:
+        self.query_one(FilterBar).focus_search()
+
+    def action_cycle_filter(self) -> None:
+        self.query_one(FilterBar).cycle_mode()
+
+    def action_set_filter(self, mode: str) -> None:
+        self.query_one(FilterBar).set_mode(FilterMode(mode))
+
+    def action_cycle_sort(self) -> None:
+        fields = list(SortField)
+        self._sort_field = fields[(fields.index(self._sort_field) + 1) % len(fields)]
+        self._refresh_table()
+
+    def action_toggle_sort_direction(self) -> None:
+        self._sort_descending = not self._sort_descending
+        self._refresh_table()
+
+    def _refresh_table(self) -> None:
+        self._show_sort_order()
+        if self.summary is None:
+            return
+        visible = self.query_one(FilterBar).apply(self.summary.repos)
+        self.query_one(RepoTable).show_repos(
+            sort_repos(visible, self._sort_field, self._sort_descending)
         )
+        message = self.query_one("#message", Static)
+        message.display = not visible
+        message.update(
+            "No repositories match the filter."
+            if self.summary.repos
+            else "No Git repositories found."
+        )
+
+    def _show_sort_order(self) -> None:
+        arrow = "▼" if self._sort_descending else "▲"
+        self.query_one(RepoTable).border_subtitle = f"sort: {self._sort_field} {arrow}"
