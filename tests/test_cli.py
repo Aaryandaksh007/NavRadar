@@ -1,0 +1,242 @@
+"""Tests for the command-line interface."""
+
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from conftest import GitRepoFactory
+from typer.testing import CliRunner
+
+from navradar import __version__
+from navradar.cli import app, format_age, format_size
+from navradar.models import ScanSummary
+from navradar.paths import get_cache_db_path, get_config_file
+
+runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    monkeypatch.setenv("COLUMNS", "120")
+    monkeypatch.setenv("NO_COLOR", "1")
+
+
+@pytest.fixture
+def root(git_repo_factory: GitRepoFactory) -> Path:
+    """Three repos whose order differs for each sort field."""
+    alpha = git_repo_factory("ws/alpha", files={"README.md": "x", "big.bin": "x" * 200_000})
+    git_repo_factory("ws/Beta", files={"README.md": "x", "LICENSE": "x", ".gitignore": "x"})
+    git_repo_factory("ws/gamma", commit=False)
+    (alpha / "new.txt").write_text("x")
+    return alpha.parent
+
+
+def scan_json(*args: str) -> ScanSummary:
+    result = runner.invoke(app, ["scan", "--json", *args])
+    assert result.exit_code == 0, result.output
+    return ScanSummary.model_validate_json(result.stdout)
+
+
+def write_config(content: str) -> None:
+    path = get_config_file()
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version(flag: str) -> None:
+    result = runner.invoke(app, [flag])
+    assert result.exit_code == 0
+    assert result.stdout == f"navradar {__version__}\n"
+
+
+def test_runs_as_a_module() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "navradar", "--version"], check=True, capture_output=True, text=True
+    )
+    assert result.stdout == f"navradar {__version__}\n"
+
+
+def test_scan_prints_a_table(root: Path) -> None:
+    result = runner.invoke(app, ["scan", str(root)])
+    assert result.exit_code == 0
+    lines = {line.split()[0]: line for line in result.stdout.splitlines() if line.strip()}
+    assert "main" in lines["alpha"]
+    assert "DIRTY*" in lines["alpha"]
+    assert "33%" in lines["alpha"]
+    assert "CLEAN" in lines["Beta"]
+    assert "never" in lines["gamma"]
+    assert "3 repos | 1 dirty" in result.stdout
+
+
+def test_scan_empty_directory(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["scan", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "No Git repositories found." in result.stdout
+
+
+def test_names_are_not_parsed_as_markup(git_repo_factory: GitRepoFactory) -> None:
+    repo = git_repo_factory("ws/[red]name")
+    assert "[red]name" in runner.invoke(app, ["scan", str(repo.parent)]).stdout
+
+
+def test_scan_json_is_a_scan_summary(root: Path) -> None:
+    summary = scan_json(str(root))
+    assert summary.total_repos == 3
+    assert summary.roots == [root.resolve()]
+
+
+def test_dirty_only_filters_repos_but_not_totals(root: Path) -> None:
+    summary = scan_json(str(root), "--dirty-only")
+    assert [repo.name for repo in summary.repos] == ["alpha"]
+    assert summary.total_repos == 3
+
+    (root / "alpha" / "new.txt").unlink()
+    result = runner.invoke(app, ["scan", str(root), "--dirty-only", "--no-cache"])
+    assert "No repositories with uncommitted changes." in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], ["alpha", "Beta", "gamma"]),
+        (["--sort", "name", "--desc"], ["gamma", "Beta", "alpha"]),
+        (["-s", "size", "--desc"], ["alpha", "Beta", "gamma"]),
+        (["-s", "health"], ["gamma", "alpha", "Beta"]),
+        (["-s", "status", "--desc"], ["alpha", "Beta", "gamma"]),
+    ],
+)
+def test_sort(root: Path, args: list[str], expected: list[str]) -> None:
+    assert [repo.name for repo in scan_json(str(root), *args).repos] == expected
+
+
+def test_sort_by_last_commit(
+    git_repo_factory: GitRepoFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "1700000000 +0000")
+    git_repo_factory("ws/a-old")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "1600000000 +0000")
+    git_repo_factory("ws/b-older")
+    root = git_repo_factory("ws/c-never", commit=False).parent
+    names = [repo.name for repo in scan_json(str(root), "-s", "modified", "--desc").repos]
+    assert names == ["a-old", "b-older", "c-never"]
+
+
+def test_max_depth_overrides_config(root: Path) -> None:
+    write_config("[scan]\nmax_depth = 0\n")
+    assert scan_json(str(root)).total_repos == 0
+    assert scan_json(str(root), "--max-depth", "1").total_repos == 3
+
+
+def test_no_cache(root: Path) -> None:
+    scan_json(str(root))
+    assert all(repo.from_cache for repo in scan_json(str(root)).repos)
+    assert not any(repo.from_cache for repo in scan_json(str(root), "--no-cache").repos)
+
+
+def test_roots_come_from_the_config(root: Path) -> None:
+    write_config(f"[scan]\nroots = [{json.dumps(str(root))}, '/no/such/dir']\n")
+    result = runner.invoke(app, ["scan", "--json"])
+    assert result.exit_code == 0
+    assert ScanSummary.model_validate_json(result.stdout).total_repos == 3
+    assert "skipping missing scan root /no/such/dir" in result.stderr
+
+
+def test_roots_default_to_the_current_directory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(root)
+    assert scan_json().total_repos == 3
+
+
+@pytest.mark.parametrize(
+    "args", [["/no/such/dir"], ["--sort", "colour"], ["--max-depth", "-1"], ["--bogus"]]
+)
+def test_invalid_arguments_exit_2(args: list[str]) -> None:
+    assert runner.invoke(app, ["scan", *args]).exit_code == 2
+
+
+def test_no_existing_configured_root_exits_2() -> None:
+    write_config("[scan]\nroots = ['/no/such/dir']\n")
+    result = runner.invoke(app, ["scan"])
+    assert result.exit_code == 2
+    assert "/no/such/dir" in result.stderr
+
+
+def test_invalid_config_exits_1(tmp_path: Path) -> None:
+    path = tmp_path / "bad.toml"
+    path.write_text("[scan\n")
+    result = runner.invoke(app, ["scan", "--config", str(path)])
+    assert result.exit_code == 1
+    assert "invalid TOML" in result.stderr
+    assert result.stdout == ""
+
+
+def test_missing_git_exits_1(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = runner.invoke(app, ["scan", str(root)])
+    assert result.exit_code == 1
+    assert "git executable not found" in result.stderr
+
+
+def test_cache_status_and_clear(root: Path) -> None:
+    result = runner.invoke(app, ["cache", "status"])
+    assert result.exit_code == 0
+    assert "Cached repos: 0" in result.stdout
+    assert "never" in result.stdout
+    assert not get_cache_db_path().exists()
+    assert "Removed 0 cached repos." in runner.invoke(app, ["cache", "clear"]).stdout
+
+    scan_json(str(root))
+    result = runner.invoke(app, ["cache", "status"])
+    assert str(get_cache_db_path()) in result.stdout
+    assert "Cached repos: 3" in result.stdout
+    assert "never" not in result.stdout
+
+    assert "Removed 3 cached repos." in runner.invoke(app, ["cache", "clear"]).stdout
+    assert "Cached repos: 0" in runner.invoke(app, ["cache", "status"]).stdout
+
+
+def test_unreadable_cache_exits_1() -> None:
+    get_cache_db_path().mkdir(parents=True)
+    result = runner.invoke(app, ["cache", "status"])
+    assert result.exit_code == 1
+    assert "cannot read cache" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.00 KB"),
+        (int(14.2 * 1024**2), "14.2 MB"),
+        (892 * 1024**2, "892 MB"),
+        (5000 * 1024**4, "5000 TB"),
+    ],
+)
+def test_format_size(size: int, expected: str) -> None:
+    assert format_size(size) == expected
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"),
+    [
+        (timedelta(seconds=-5), "just now"),
+        (timedelta(minutes=14), "14m ago"),
+        (timedelta(hours=2), "2h ago"),
+        (timedelta(days=3), "3d ago"),
+        (timedelta(days=65), "2mo ago"),
+        (timedelta(days=800), "2y ago"),
+    ],
+)
+def test_format_age(age: timedelta, expected: str) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    assert format_age(now - age, now) == expected
+    assert format_age(None) == "never"
