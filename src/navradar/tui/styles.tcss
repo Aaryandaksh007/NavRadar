@@ -14,11 +14,63 @@ HeaderBar {
     text-overflow: ellipsis;
 }
 
-#body {
+FilterBar {
+    dock: top;
+    height: 1;
+    margin: 3 1 0 1;
+}
+
+#filter-modes {
+    width: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#search-label {
+    width: auto;
+    margin: 0 1;
+    color: $text-muted;
+}
+
+#search {
+    width: 20;
+}
+
+#search:focus {
+    color: $primary;
+}
+
+#message {
+    height: auto;
+    padding: 1;
+    text-align: center;
+    color: $text-muted;
+}
+
+RepoTable {
     height: 1fr;
     border: solid $border;
-    content-align: center middle;
+    border-subtitle-color: $text-muted;
+    background: $background;
+    overflow-x: hidden;
+    scrollbar-gutter: stable;
+    scrollbar-size-vertical: 1;
+}
+
+RepoTable:focus {
+    background-tint: $background 0%;
+    border: solid $primary;
+}
+
+RepoTable > .datatable--header {
+    background: $background;
     color: $text-muted;
+    text-style: bold;
+}
+
+RepoTable > .datatable--cursor {
+    background: $border;
+    color: $foreground;
 }
 
 Footer {
