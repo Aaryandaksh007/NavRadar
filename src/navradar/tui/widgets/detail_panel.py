@@ -7,7 +7,8 @@ from textual.app import ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
-from navradar.cli import ACCENT, GREEN, MUTED, RED, branch_label, format_age, format_size
+from navradar.cli import ACCENT, GREEN, MUTED, RED
+from navradar.exporters import branch_label, format_age, format_size
 from navradar.models import DiskUsage, GitStatus, HealthCheck, RepoInfo
 
 
