@@ -5,14 +5,34 @@ build-backend = "hatchling.build"
 [project]
 name = "navradar"
 dynamic = ["version"]
-description = "A TUI program to check your repo status."
+description = "A read-only terminal dashboard for the state, size and health of your local Git repositories."
+readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ekansh-exe" }]
+keywords = ["cli", "dashboard", "disk-usage", "git", "repositories", "terminal", "tui"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Version Control :: Git",
+]
 dependencies = [
     "pydantic>=2.0",
-    "rich",
-    "textual",
-    "typer",
+    "rich>=14.0",
+    "textual>=8.0",
+    "typer>=0.30",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ekansh-exe/NavRadar"
+Issues = "https://github.com/ekansh-exe/NavRadar/issues"
 
 [project.scripts]
 navradar = "navradar.cli:app"

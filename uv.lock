@@ -362,9 +362,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "pydantic", specifier = ">=2.0" },
-    { name = "rich" },
-    { name = "textual" },
-    { name = "typer" },
+    { name = "rich", specifier = ">=14.0" },
+    { name = "textual", specifier = ">=8.0" },
+    { name = "typer", specifier = ">=0.30" },
 ]
 
 [package.metadata.requires-dev]
