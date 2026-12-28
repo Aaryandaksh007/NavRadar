@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from conftest import GitRepoFactory
+from conftest import ODD_NAMES, GitRepoFactory
 from typer.testing import CliRunner
 
 from navradar import __version__, cli
@@ -382,3 +382,15 @@ def test_config_show_rejects_an_invalid_file() -> None:
     result = runner.invoke(app, ["config", "show"])
     assert result.exit_code == 1
     assert "invalid TOML" in result.stderr
+
+
+@pytest.mark.parametrize("command", [["scan"], ["scan", "--json"], ["report"]])
+def test_odd_names_are_printed_safely(git_repo_factory: GitRepoFactory, command: list[str]) -> None:
+    root = [git_repo_factory(f"ws/{name}") for name in ODD_NAMES][0].parent
+    # A real process, because CliRunner does not use the terminal's encoding.
+    result = subprocess.run(
+        [sys.executable, "-m", "navradar", *command, str(root)], capture_output=True
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert "日本語".encode() in result.stdout
+    assert b"\x1b" not in result.stdout

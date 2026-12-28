@@ -1,15 +1,17 @@
 """Tests for the scan orchestrator."""
 
+import os
 import threading
 from pathlib import Path
 
 import pytest
-from conftest import GitRepoFactory
+from conftest import ODD_NAMES, GitRepoFactory
 
 from navradar import scanner
 from navradar.config import CacheConfig, NavRadarConfig, ScanConfig
+from navradar.exporters import export_json, export_markdown
 from navradar.git_inspector import GitNotFoundError
-from navradar.models import RepoState
+from navradar.models import RepoState, ScanSummary
 from navradar.paths import get_cache_db_path
 from navradar.scanner import scan_workspace
 
@@ -150,3 +152,61 @@ def test_interrupt_cancels_queued_work(root: Path, monkeypatch: pytest.MonkeyPat
     with pytest.raises(KeyboardInterrupt):
         scan_workspace([root], config, on_progress=interrupt)
     assert len(inspected) < 200
+
+
+def test_odd_directory_names(git_repo_factory: GitRepoFactory) -> None:
+    paths = [git_repo_factory(f"ws/{name}") for name in ODD_NAMES]
+    root = paths[0].parent
+    first = scan_workspace([root], NavRadarConfig())
+    assert {repo.path for repo in first.repos} == {path.resolve() for path in paths}
+    assert all(repo.git.state is RepoState.CLEAN for repo in first.repos)
+
+    # Everything but the name that is not UTF-8 can be cached.
+    second = scan_workspace([root], NavRadarConfig())
+    assert [repo.name for repo in second.repos if not repo.from_cache] == ["caf\ufffd"]
+
+    # Reports must always be encodable, and keep one table row per repository.
+    parsed = ScanSummary.model_validate_json(export_json(first).encode())
+    assert [repo.name for repo in parsed.repos] == [repo.name for repo in first.repos]
+    markdown = export_markdown(first).encode().decode()
+    assert "\x1b" not in markdown
+    assert sum(line.startswith("|") for line in markdown.splitlines()) == 3 + 2 + len(paths)
+
+
+def test_undecodable_root(git_repo_factory: GitRepoFactory) -> None:
+    root = git_repo_factory(os.fsdecode(b"r\xe9/repo")).parent
+    summary = scan_workspace([root], NavRadarConfig())
+    assert summary.total_repos == 1
+    export_json(summary).encode()
+    export_markdown(summary).encode()
+
+
+def test_empty_bare_and_damaged_repos(git_repo_factory: GitRepoFactory, tmp_path: Path) -> None:
+    git_repo_factory("ws/empty", commit=False)
+    # A common worktree layout: a bare repository behind a ".git" file.
+    git_repo_factory("ws/hub/.bare", bare=True, commit=False)
+    (tmp_path / "ws" / "hub" / ".git").write_text("gitdir: ./.bare\n")
+    (git_repo_factory("ws/bad-index") / ".git" / "index").write_text("garbage")
+    (git_repo_factory("ws/bad-head") / ".git" / "HEAD").write_text("garbage")
+    dangling = tmp_path / "ws" / "dangling"
+    dangling.mkdir()
+    (dangling / ".git").write_text("gitdir: /no/such/dir\n")
+
+    summary = scan_workspace([tmp_path / "ws"], NavRadarConfig())
+    states = {repo.name: repo.git.state for repo in summary.repos}
+    assert states == {
+        "empty": RepoState.CLEAN,
+        "hub": RepoState.BARE,
+        "bad-index": RepoState.ERROR,
+        "bad-head": RepoState.ERROR,
+        "dangling": RepoState.ERROR,
+    }
+    for repo in summary.repos:
+        assert bool(repo.git.error_message) == (repo.git.state is RepoState.ERROR)
+
+
+def test_repo_deleted_during_the_scan(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gone = root / "gone"
+    monkeypatch.setattr(scanner, "discover_repos", lambda *args, **kwargs: [root / "clean", gone])
+    summary = scan_workspace([root], NavRadarConfig())
+    assert [repo.git.state for repo in summary.repos] == [RepoState.CLEAN, RepoState.ERROR]
