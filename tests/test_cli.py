@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from typer.testing import CliRunner
 
 from navradar import __version__, cli
 from navradar.cli import app
-from navradar.config import NavRadarConfig
+from navradar.config import NavRadarConfig, load_config, render_default_config
 from navradar.models import ScanSummary
 from navradar.paths import get_cache_db_path, get_config_file
 from navradar.tui.app import NavRadarApp
@@ -329,3 +330,55 @@ def test_report_of_an_empty_workspace(tmp_path: Path) -> None:
 def test_report_bad_arguments_exit_2(tmp_path: Path, args: list[str]) -> None:
     args = [arg.format(tmp=tmp_path) for arg in args]
     assert runner.invoke(app, ["report", str(tmp_path), *args]).exit_code == 2
+
+
+def test_config_path(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["config", "path"])
+    assert result.exit_code == 0
+    assert result.stdout == f"{tmp_path / 'xdg-config' / 'navradar' / 'config.toml'}\n"
+
+
+def test_config_init_creates_a_valid_file() -> None:
+    result = runner.invoke(app, ["config", "init"])
+    assert result.exit_code == 0
+    assert str(get_config_file()) in result.stdout
+    assert get_config_file().read_text() == render_default_config()
+    load_config()
+
+
+def test_config_init_does_not_overwrite_without_force() -> None:
+    write_config("[scan]\nmax_depth = 9\n")
+    result = runner.invoke(app, ["config", "init"])
+    assert result.exit_code == 1
+    assert "--force" in result.stderr
+    assert load_config().scan.max_depth == 9
+
+    assert runner.invoke(app, ["config", "init", "--force"]).exit_code == 0
+    assert load_config().scan.max_depth == 4
+
+
+def test_config_init_reports_write_errors(tmp_path: Path) -> None:
+    (tmp_path / "xdg-config").write_text("a file where the directory should be")
+    result = runner.invoke(app, ["config", "init"])
+    assert result.exit_code == 1
+    assert result.stderr.startswith("Error: ")
+
+
+def test_config_show_prints_the_effective_config() -> None:
+    result = runner.invoke(app, ["config", "show"])
+    assert result.exit_code == 0
+    assert "does not exist" in result.stdout
+    assert NavRadarConfig.model_validate(tomllib.loads(result.stdout)) == NavRadarConfig()
+
+    write_config("[scan]\nmax_depth = 9\n")
+    shown = tomllib.loads(runner.invoke(app, ["config", "show"]).stdout)
+    assert NavRadarConfig.model_validate(shown) == load_config()
+    assert shown["scan"]["max_depth"] == 9
+    assert shown["cache"]["ttl_seconds"] == 300
+
+
+def test_config_show_rejects_an_invalid_file() -> None:
+    write_config("[scan\n")
+    result = runner.invoke(app, ["config", "show"])
+    assert result.exit_code == 1
+    assert "invalid TOML" in result.stderr

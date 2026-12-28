@@ -4,7 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from navradar.config import ConfigError, NavRadarConfig, load_config, render_default_config
+from navradar.config import (
+    ConfigError,
+    NavRadarConfig,
+    ScanConfig,
+    StorageConfig,
+    UIConfig,
+    load_config,
+    render_config,
+    render_default_config,
+)
 from navradar.paths import get_cache_db_path, get_cache_dir, get_config_dir, get_config_file
 
 
@@ -123,3 +132,19 @@ def test_default_config_round_trip(home: Path) -> None:
     defaults = NavRadarConfig()
     scan = config.scan.model_copy(update={"roots": defaults.scan.roots})
     assert config.model_copy(update={"scan": scan}) == defaults
+
+
+def test_render_config_round_trip(home: Path) -> None:
+    config = NavRadarConfig(
+        scan=ScanConfig(
+            roots=[Path('/a "quoted" \\ path'), Path("/ünï\tcode\x7f")],
+            ignore_dirs=set(),
+            follow_symlinks=True,
+        ),
+        storage=StorageConfig(tracked_artifacts={"b", "a"}),
+        ui=UIConfig(default_sort="size"),
+    )
+    assert load_config(write(home / "c.toml", render_config(config))) == config
+    assert 'tracked_artifacts = ["a", "b"]' in render_config(config)
+    defaults = NavRadarConfig()
+    assert load_config(write(home / "d.toml", render_config(defaults))) == defaults
