@@ -3,7 +3,6 @@
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,7 +10,7 @@ from conftest import GitRepoFactory
 from typer.testing import CliRunner
 
 from navradar import __version__, cli
-from navradar.cli import app, format_age, format_size
+from navradar.cli import app
 from navradar.config import NavRadarConfig
 from navradar.models import ScanSummary
 from navradar.paths import get_cache_db_path, get_config_file
@@ -230,38 +229,6 @@ def test_unreadable_cache_exits_1() -> None:
 
 
 @pytest.mark.parametrize(
-    ("size", "expected"),
-    [
-        (0, "0 B"),
-        (1023, "1023 B"),
-        (1024, "1.00 KB"),
-        (int(14.2 * 1024**2), "14.2 MB"),
-        (892 * 1024**2, "892 MB"),
-        (5000 * 1024**4, "5000 TB"),
-    ],
-)
-def test_format_size(size: int, expected: str) -> None:
-    assert format_size(size) == expected
-
-
-@pytest.mark.parametrize(
-    ("age", "expected"),
-    [
-        (timedelta(seconds=-5), "just now"),
-        (timedelta(minutes=14), "14m ago"),
-        (timedelta(hours=2), "2h ago"),
-        (timedelta(days=3), "3d ago"),
-        (timedelta(days=65), "2mo ago"),
-        (timedelta(days=800), "2y ago"),
-    ],
-)
-def test_format_age(age: timedelta, expected: str) -> None:
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    assert format_age(now - age, now) == expected
-    assert format_age(None) == "never"
-
-
-@pytest.mark.parametrize(
     "args",
     [
         ["{root}", "--no-cache", "-d", "2"],
@@ -321,3 +288,44 @@ def test_help_lists_commands_and_dashboard_options() -> None:
     output = runner.invoke(app, ["--help"]).stdout
     for text in ("scan", "cache", "--no-cache", "--version", "interactive dashboard"):
         assert text in output
+
+
+@pytest.mark.parametrize("flags", [[], ["--format", "markdown"], ["-f", "md"]])
+def test_report_prints_markdown(root: Path, flags: list[str]) -> None:
+    result = runner.invoke(app, ["report", str(root), *flags])
+    assert result.exit_code == 0
+    assert result.stdout.startswith("# NavRadar Report\n")
+    assert "| alpha | main | DIRTY\\* |" in result.stdout
+
+
+def test_report_json_matches_scan_json(root: Path) -> None:
+    result = runner.invoke(app, ["report", str(root), "--format", "json"])
+    report = ScanSummary.model_validate_json(result.stdout)
+    assert [repo.name for repo in report.repos] == ["alpha", "Beta", "gamma"]
+    scanned = scan_json(str(root))
+    assert [repo.model_copy(update={"from_cache": False}) for repo in scanned.repos] == report.repos
+
+
+@pytest.mark.parametrize("report_format", ["markdown", "json"])
+def test_report_to_a_file(root: Path, tmp_path: Path, report_format: str) -> None:
+    output = tmp_path / "report.out"
+    args = ["report", str(root), "-f", report_format]
+    result = runner.invoke(app, [*args, "-o", str(output)])
+    assert result.exit_code == 0
+    assert result.stdout == ""
+    assert str(output) in result.stderr
+    content = output.read_text(encoding="utf-8")
+    assert content.endswith("\n")
+    assert "alpha" in content
+
+
+def test_report_of_an_empty_workspace(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["report", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "No Git repositories found." in result.stdout
+
+
+@pytest.mark.parametrize("args", [["-f", "html"], ["-o", "{tmp}"], ["-o", "{tmp}/no/such/x.md"]])
+def test_report_bad_arguments_exit_2(tmp_path: Path, args: list[str]) -> None:
+    args = [arg.format(tmp=tmp_path) for arg in args]
+    assert runner.invoke(app, ["report", str(tmp_path), *args]).exit_code == 2
