@@ -6,7 +6,8 @@ from rich.text import Text
 from textual.widgets import Static
 
 from navradar import __version__
-from navradar.cli import ACCENT, BORDER, GREEN, RED, YELLOW, format_age, format_size
+from navradar.cli import ACCENT, BORDER, GREEN, RED, YELLOW
+from navradar.exporters import format_age, format_size
 from navradar.models import ScanSummary
 
 

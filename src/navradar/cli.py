@@ -19,8 +19,16 @@ from typer.core import TyperGroup
 from navradar import __version__
 from navradar.cache import CacheStats, ScanCache
 from navradar.config import ConfigError, NavRadarConfig, load_config
+from navradar.exporters import (
+    branch_label,
+    export_json,
+    export_markdown,
+    format_age,
+    format_size,
+    status_label,
+)
 from navradar.git_inspector import GitNotFoundError, ensure_git_available
-from navradar.models import RepoInfo, RepoState, ScanSummary
+from navradar.models import RepoInfo, ScanSummary
 from navradar.paths import get_cache_db_path
 from navradar.scanner import scan_workspace
 
@@ -96,52 +104,6 @@ class SortField(StrEnum):
     STATUS = "status"
 
 
-# --- Formatting -------------------------------------------------------------
-
-
-def format_size(size: int) -> str:
-    """Format bytes with three significant digits, such as ``1.42 GB``."""
-    if size < 1024:
-        return f"{size} B"
-    value = float(size)
-    unit = "B"
-    for unit in ("KB", "MB", "GB", "TB"):  # noqa: B007 - used after the loop
-        value /= 1024
-        if value < 1024:
-            break
-    decimals = 2 if value < 10 else 1 if value < 100 else 0
-    return f"{value:.{decimals}f} {unit}"
-
-
-def format_age(moment: datetime | None, now: datetime | None = None) -> str:
-    """Format a time relative to now, such as ``3d ago``."""
-    if moment is None:
-        return "never"
-    seconds = ((now or datetime.now(UTC)) - moment).total_seconds()
-    if seconds < 60:
-        return "just now"
-    for size, suffix in ((365 * 86400, "y"), (30 * 86400, "mo"), (86400, "d"), (3600, "h")):
-        if seconds >= size:
-            return f"{int(seconds // size)}{suffix} ago"
-    return f"{int(seconds // 60)}m ago"
-
-
-def status_label(repo: RepoInfo) -> str:
-    """Return the status shown to users. ``DIRTY*`` means untracked files."""
-    if repo.git.state in (RepoState.ERROR, RepoState.BARE):
-        return repo.git.state.value.upper()
-    if not repo.git.is_dirty:
-        return "CLEAN"
-    return "DIRTY*" if repo.git.untracked_count else "DIRTY"
-
-
-def branch_label(repo: RepoInfo) -> str:
-    """Return the branch name, or ``@<sha>`` for a detached HEAD."""
-    if repo.git.branch is not None:
-        return repo.git.branch
-    return f"@{repo.git.commit_hash}" if repo.git.commit_hash else "-"
-
-
 def sort_repos(repos: list[RepoInfo], field: SortField, descending: bool = False) -> list[RepoInfo]:
     """Sort repositories, with ties always in ascending name order."""
     never = datetime.min.replace(tzinfo=UTC)
@@ -154,6 +116,12 @@ def sort_repos(repos: list[RepoInfo], field: SortField, descending: bool = False
     }
     by_name = sorted(repos, key=lambda repo: (repo.name.casefold(), str(repo.path)))
     return sorted(by_name, key=keys[field], reverse=descending)
+
+
+class ReportFormat(StrEnum):
+    MARKDOWN = "markdown"
+    MD = "md"
+    JSON = "json"
 
 
 # --- Shared command steps ---------------------------------------------------
@@ -304,7 +272,7 @@ def scan(
     repos = [repo for repo in summary.repos if repo.git.is_dirty or not dirty_only]
     summary = summary.model_copy(update={"repos": sort_repos(repos, sort, desc)})
     if as_json:
-        typer.echo(summary.model_dump_json(indent=2))
+        typer.echo(export_json(summary))
     else:
         _print_summary(summary)
 
@@ -355,6 +323,41 @@ def _build_table(repos: list[RepoInfo]) -> Table:
             Text(f"{score}%", style=GREEN if score == 100 else YELLOW if score >= 50 else RED),
         )
     return table
+
+
+@app.command()
+def report(
+    root_paths: RootPaths = None,
+    report_format: Annotated[
+        ReportFormat, typer.Option("--format", "-f", help="Output format. 'md' means markdown.")
+    ] = ReportFormat.MARKDOWN,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output", "-o", dir_okay=False, help="Write to a file instead of standard output."
+        ),
+    ] = None,
+    no_cache: NoCache = False,
+    max_depth: MaxDepth = None,
+    config_path: ConfigPath = None,
+) -> None:
+    """Export a scan report as Markdown or JSON."""
+    # Checked first, so that a typo does not cost a whole scan.
+    if output is not None and not output.parent.is_dir():
+        _fail(f"output directory does not exist: {output.parent}", EXIT_USAGE_ERROR)
+    config = _load_config(config_path, max_depth)
+    summary = _run_scan(_resolve_roots(root_paths, config), config, use_cache=not no_cache)
+    summary = summary.model_copy(update={"repos": sort_repos(summary.repos, SortField.NAME)})
+    export = export_json if report_format is ReportFormat.JSON else export_markdown
+    text = export(summary)
+    if output is None:
+        typer.echo(text)
+        return
+    try:
+        output.write_text(text + "\n", encoding="utf-8")
+    except OSError as exc:
+        _fail(f"cannot write report: {exc}")
+    typer.echo(f"Report written to {output}", err=True)
 
 
 @cache_app.command("status")

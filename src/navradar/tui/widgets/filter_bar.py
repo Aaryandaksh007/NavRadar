@@ -9,7 +9,8 @@ from textual.containers import Horizontal
 from textual.message import Message
 from textual.widgets import Input, Static
 
-from navradar.cli import ACCENT, MUTED, branch_label
+from navradar.cli import ACCENT, MUTED
+from navradar.exporters import branch_label
 from navradar.models import RepoInfo
 
 

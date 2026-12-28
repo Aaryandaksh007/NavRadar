@@ -7,16 +7,8 @@ from textual import events
 from textual.binding import Binding
 from textual.widgets import DataTable
 
-from navradar.cli import (
-    GREEN,
-    MUTED,
-    RED,
-    YELLOW,
-    branch_label,
-    format_age,
-    format_size,
-    status_label,
-)
+from navradar.cli import GREEN, MUTED, RED, YELLOW
+from navradar.exporters import branch_label, format_age, format_size, status_label
 from navradar.models import RepoInfo
 
 _STATUS_COLORS = {"CLEAN": GREEN, "BARE": MUTED, "ERROR": RED}
