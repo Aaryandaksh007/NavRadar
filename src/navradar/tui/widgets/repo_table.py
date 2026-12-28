@@ -8,7 +8,7 @@ from textual.binding import Binding
 from textual.widgets import DataTable
 
 from navradar.cli import GREEN, MUTED, RED, YELLOW
-from navradar.exporters import branch_label, format_age, format_size, status_label
+from navradar.exporters import branch_label, format_age, format_size, printable, status_label
 from navradar.models import RepoInfo
 
 _STATUS_COLORS = {"CLEAN": GREEN, "BARE": MUTED, "ERROR": RED}
@@ -107,7 +107,7 @@ def _cells(repo: RepoInfo) -> list[Text]:
     )
     return [
         Text("●", style=GREEN if score == 100 else YELLOW if score >= 50 else RED),
-        Text(repo.name, no_wrap=True, overflow="ellipsis"),
+        Text(printable(repo.name), no_wrap=True, overflow="ellipsis"),
         Text(branch_label(repo), no_wrap=True, overflow="ellipsis"),
         Text(status, style=_STATUS_COLORS.get(status, YELLOW)),
         tracking,

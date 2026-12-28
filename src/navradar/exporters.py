@@ -3,9 +3,18 @@
 import re
 from datetime import UTC, datetime
 
-from navradar.models import RepoInfo, RepoState, ScanSummary
+from navradar.models import RepoInfo, RepoState, ScanSummary, replace_undecodable
 
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>|~&])")
+
+
+def printable(text: str) -> str:
+    """Make text from a repository safe to show on one line of a terminal.
+
+    File names and commit messages can contain newlines and escape sequences.
+    """
+    return _CONTROL_CHARACTERS.sub("\N{REPLACEMENT CHARACTER}", replace_undecodable(text))
 
 
 def format_size(size: int) -> str:
@@ -141,4 +150,4 @@ def _format_time(moment: datetime) -> str:
 
 def _escape(text: str) -> str:
     """Escape Markdown, and fold whitespace so that a cell stays on one line."""
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", " ".join(text.split()))
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", printable(" ".join(text.split())))

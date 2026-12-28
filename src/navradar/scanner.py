@@ -14,7 +14,7 @@ from navradar.config import NavRadarConfig
 from navradar.discovery import discover_repos
 from navradar.git_inspector import ensure_git_available, inspect_git
 from navradar.health import check_health
-from navradar.models import RepoInfo, ScanSummary
+from navradar.models import RepoInfo, ScanSummary, replace_undecodable
 from navradar.paths import get_cache_db_path
 from navradar.storage import analyze_storage
 
@@ -114,7 +114,7 @@ def _inspect_repo(path: Path, config: NavRadarConfig) -> tuple[RepoInfo, int]:
     # Read before inspecting, so a change made meanwhile invalidates the entry.
     git_mtime = get_git_mtime(path)
     repo = RepoInfo(
-        name=path.name or str(path),
+        name=replace_undecodable(path.name or str(path)),
         path=path,
         git=inspect_git(path),
         disk=analyze_storage(path, config.storage.tracked_artifacts),

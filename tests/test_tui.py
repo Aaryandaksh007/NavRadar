@@ -1,12 +1,13 @@
 """Headless pilot tests for the Textual dashboard."""
 
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 import pytest
-from conftest import GitRepoFactory
+from conftest import ODD_NAMES, GitRepoFactory
 from textual.pilot import Pilot
 from textual.widgets import Static
 
@@ -483,3 +484,24 @@ async def test_ui_stays_usable_during_a_rescan(
         assert len(scans) == 1
         assert selected(table) == "beta"
         assert "Scanned" in header_text(app)
+
+
+async def test_odd_names_and_messages_are_shown_safely(git_repo_factory: GitRepoFactory) -> None:
+    repos = [git_repo_factory(f"ws/{name}") for name in ODD_NAMES]
+    for repo in repos:
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "-m", "clear \x1b[2J screen"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+    app = NavRadarApp([repos[0].parent], NavRadarConfig())
+    async with app.run_test(size=SIZE) as pilot:
+        table = await ready(app, pilot)
+        for _ in repos:
+            assert "\x1b" not in detail_text(app)
+            detail_text(app).encode()
+            await pilot.press("j")
+            await pilot.pause()
+        "".join(names(table)).encode()
+        assert not any("\x1b" in name or "\n" in name for name in names(table))

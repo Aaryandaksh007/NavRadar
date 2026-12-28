@@ -8,7 +8,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 from navradar.cli import ACCENT, GREEN, MUTED, RED
-from navradar.exporters import branch_label, format_age, format_size
+from navradar.exporters import branch_label, format_age, format_size, printable
 from navradar.models import DiskUsage, GitStatus, HealthCheck, RepoInfo
 
 
@@ -23,7 +23,7 @@ class DetailPanel(VerticalScroll, can_focus=False):
 
 def _details(repo: RepoInfo) -> Text:
     lines = [
-        Text.assemble(("SELECTED: ", "bold"), (repo.name, f"bold {ACCENT}")),
+        Text.assemble(("SELECTED: ", "bold"), (printable(repo.name), f"bold {ACCENT}")),
         _field("Path", _shorten_home(repo.path)),
         _field("Remote", repo.git.remote_url or "none"),
         _field("Branch", f"{branch_label(repo)}  ↑{repo.git.ahead} ↓{repo.git.behind}"),
@@ -37,7 +37,7 @@ def _details(repo: RepoInfo) -> Text:
 
 
 def _field(label: str, value: str, style: str = "") -> Text:
-    return Text.assemble((f"{label}: ", MUTED), (value, style))
+    return Text.assemble((f"{label}: ", MUTED), (printable(value), style))
 
 
 def _shorten_home(path: Path) -> str:

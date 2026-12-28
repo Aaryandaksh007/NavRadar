@@ -8,6 +8,17 @@ from typing import Protocol
 
 import pytest
 
+# Valid Linux directory names that are easy to mishandle.
+ODD_NAMES = [
+    "日本語 プロジェクト",
+    " spaces around ",
+    "new\nline",
+    "escape\x1b[31mred",
+    "quo'te\"$HOME`x`",
+    "-dash",
+    os.fsdecode(b"caf\xe9"),  # not valid UTF-8
+]
+
 
 class GitRepoFactory(Protocol):
     def __call__(

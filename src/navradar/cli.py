@@ -31,6 +31,7 @@ from navradar.exporters import (
     export_markdown,
     format_age,
     format_size,
+    printable,
     status_label,
 )
 from navradar.git_inspector import GitNotFoundError, ensure_git_available
@@ -320,7 +321,7 @@ def _build_table(repos: list[RepoInfo]) -> Table:
         git = repo.git
         # Text, unlike str, is not parsed for markup such as "[red]".
         table.add_row(
-            Text(repo.name),
+            Text(printable(repo.name)),
             Text(branch_label(repo)),
             Text(status, style=status_styles.get(status, YELLOW)),
             Text(f"↑{git.ahead} ↓{git.behind}")
@@ -365,7 +366,7 @@ def report(
         output.write_text(text + "\n", encoding="utf-8")
     except OSError as exc:
         _fail(f"cannot write report: {exc}")
-    typer.echo(f"Report written to {output}", err=True)
+    typer.echo(printable(f"Report written to {output}"), err=True)
 
 
 @cache_app.command("status")

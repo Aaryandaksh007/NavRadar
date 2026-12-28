@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import GitRepoFactory
+from conftest import ODD_NAMES, GitRepoFactory
 
 from navradar.storage import analyze_storage
 
@@ -14,7 +14,7 @@ ARTIFACTS = {"node_modules", ".venv", "dist", "build"}
 
 def du(path: Path) -> int:
     output = subprocess.run(
-        ["du", "-s", "--block-size=1", str(path)], check=True, capture_output=True, text=True
+        ["du", "-s", "--block-size=1", str(path)], check=True, capture_output=True
     ).stdout
     return int(output.split()[0])
 
@@ -123,3 +123,25 @@ def test_unreadable_dir_is_skipped(repo: Path) -> None:
     finally:
         locked.chmod(0o755)
     assert before <= after < du(repo)
+
+
+@pytest.mark.parametrize("name", ODD_NAMES, ids=ascii)
+def test_odd_names(repo: Path, name: str) -> None:
+    write(repo / name / "dist" / name)
+    usage = analyze_storage(repo, ARTIFACTS)
+    assert usage.total_bytes == du(repo)
+    assert usage.artifacts == {"dist": du(repo / name / "dist")}
+
+
+def test_self_referencing_and_dangling_symlinks(repo: Path) -> None:
+    (repo / "self").symlink_to("self")
+    (repo / "parent").symlink_to("..")
+    (repo / "dist").symlink_to("missing")
+    usage = analyze_storage(repo, ARTIFACTS)
+    assert usage.total_bytes == du(repo)
+    assert usage.artifacts == {}
+
+
+def test_special_files_do_not_block(repo: Path) -> None:
+    os.mkfifo(repo / "pipe")
+    assert analyze_storage(repo, ARTIFACTS).total_bytes == du(repo)

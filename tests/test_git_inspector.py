@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from conftest import GitRepoFactory
+from conftest import ODD_NAMES, GitRepoFactory
 
 from navradar.git_inspector import GitNotFoundError, ensure_git_available, inspect_git
 from navradar.models import RepoState
@@ -195,3 +195,59 @@ def test_inspection_changes_nothing_and_runs_no_repo_hooks(
     assert inspect_git(repo).state is RepoState.CLEAN
     assert (index.read_bytes(), index.stat().st_mtime_ns) == before
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", ODD_NAMES, ids=ascii)
+def test_odd_paths(git_repo_factory: GitRepoFactory, name: str) -> None:
+    repo = git_repo_factory(name, files={"a.txt": "a"})
+    (repo / name).write_text("x")
+    status = inspect_git(repo)
+    assert status.state is RepoState.DIRTY
+    assert status.untracked_count == 1
+
+
+def test_unicode_branch_and_commit_message(git_repo_factory: GitRepoFactory) -> None:
+    repo = git_repo_factory()
+    git(repo, "switch", "-c", "ветка/ü")
+    git(repo, "commit", "--allow-empty", "-m", "añadir ✓ 🚀")
+    status = inspect_git(repo)
+    assert status.branch == "ветка/ü"
+    assert status.commit_message == "añadir ✓ 🚀"
+
+
+def test_undecodable_commit_message(git_repo_factory: GitRepoFactory) -> None:
+    repo = git_repo_factory()
+    # "git commit" would convert the message, so write the commit object directly.
+    commit = subprocess.run(
+        ["git", "cat-file", "commit", "HEAD"], cwd=repo, check=True, capture_output=True
+    ).stdout.replace(b"initial commit", b"caf\xe9")
+    commit_hash = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=repo,
+        input=commit,
+        check=True,
+        capture_output=True,
+    ).stdout.decode()
+    git(repo, "reset", "-q", "--hard", commit_hash.strip())
+    assert inspect_git(repo).commit_message == "caf\ufffd"
+
+
+def test_legacy_commit_encoding_is_converted(git_repo_factory: GitRepoFactory) -> None:
+    repo = git_repo_factory()
+    subprocess.run(
+        ["git", "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "--allow-empty", "-F", "-"],
+        cwd=repo,
+        input=b"caf\xe9",
+        check=True,
+        capture_output=True,
+    )
+    assert inspect_git(repo).commit_message == "café"
+
+
+def test_missing_objects_are_an_error(git_repo_factory: GitRepoFactory) -> None:
+    repo = git_repo_factory()
+    for path in (repo / ".git" / "objects").glob("??/*"):
+        path.unlink()
+    status = inspect_git(repo)
+    assert status.state is RepoState.ERROR
+    assert status.error_message
