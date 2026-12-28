@@ -1,6 +1,7 @@
 """Tests for the command-line interface."""
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -286,7 +287,8 @@ def test_dashboard_needs_a_terminal() -> None:
 
 
 def test_help_lists_commands_and_dashboard_options() -> None:
-    output = runner.invoke(app, ["--help"]).stdout
+    # Typer always styles its help on GitHub Actions, which splits up the words.
+    output = re.sub(r"\x1b\[[0-9;]*m", "", runner.invoke(app, ["--help"]).stdout)
     for text in ("scan", "cache", "--no-cache", "--version", "interactive dashboard"):
         assert text in output
 
