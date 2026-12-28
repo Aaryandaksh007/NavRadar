@@ -18,7 +18,13 @@ from typer.core import TyperGroup
 
 from navradar import __version__
 from navradar.cache import CacheStats, ScanCache
-from navradar.config import ConfigError, NavRadarConfig, load_config
+from navradar.config import (
+    ConfigError,
+    NavRadarConfig,
+    load_config,
+    render_config,
+    render_default_config,
+)
 from navradar.exporters import (
     branch_label,
     export_json,
@@ -29,7 +35,7 @@ from navradar.exporters import (
 )
 from navradar.git_inspector import GitNotFoundError, ensure_git_available
 from navradar.models import RepoInfo, ScanSummary
-from navradar.paths import get_cache_db_path
+from navradar.paths import get_cache_db_path, get_config_file
 from navradar.scanner import scan_workspace
 
 EXIT_RUNTIME_ERROR = 1
@@ -94,6 +100,8 @@ app = typer.Typer(
 )
 cache_app = typer.Typer(help="Inspect or clear the scan cache.", no_args_is_help=True)
 app.add_typer(cache_app, name="cache")
+config_app = typer.Typer(help="Create, locate or show the configuration.", no_args_is_help=True)
+app.add_typer(config_app, name="config")
 
 
 class SortField(StrEnum):
@@ -394,3 +402,37 @@ def cache_clear() -> None:
         except (OSError, sqlite3.Error) as exc:
             _fail(f"cannot clear cache {db_path}: {exc}")
     typer.echo(f"Removed {removed} cached {'repo' if removed == 1 else 'repos'}.")
+
+
+@config_app.command("init")
+def config_init(
+    force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
+) -> None:
+    """Write a documented default config file."""
+    path = get_config_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Mode "x" fails if the file exists, without a gap between check and write.
+        with path.open("w" if force else "x", encoding="utf-8") as handle:
+            handle.write(render_default_config())
+    except FileExistsError:
+        _fail(f"{path} already exists; use --force to overwrite it")
+    except OSError as exc:
+        _fail(f"cannot write config file: {exc}")
+    typer.echo(f"Created {path}")
+    typer.echo("Edit scan.roots in it to list the directories you want to scan.")
+
+
+@config_app.command("path")
+def config_path_command() -> None:
+    """Print the path of the config file, whether or not it exists."""
+    typer.echo(str(get_config_file()))
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Print the effective configuration, including defaults, as TOML."""
+    config = _load_config(None, None)
+    path = get_config_file()
+    typer.echo(f"# {path}" if path.exists() else f"# Defaults ({path} does not exist)")
+    typer.echo(render_config(config), nl=False)

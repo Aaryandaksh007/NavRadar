@@ -1,5 +1,6 @@
 """TOML configuration loading and validation."""
 
+import json
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -119,6 +120,28 @@ show_detail_panel = true
 def render_default_config() -> str:
     """Return the documented default ``config.toml``."""
     return _DEFAULT_CONFIG
+
+
+def render_config(config: NavRadarConfig) -> str:
+    """Return ``config`` as TOML that loads back to an equal configuration."""
+    sections = []
+    for section, values in config:
+        lines = [f"[{section}]", *(f"{key} = {_toml_value(value)}" for key, value in values)]
+        sections.append("\n".join(lines) + "\n")
+    return "\n".join(sections)
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, set):
+        value = sorted(value)
+    if isinstance(value, list):
+        return f"[{', '.join(_toml_value(item) for item in value)}]"
+    # JSON strings are valid TOML, except that TOML also requires DEL to be escaped.
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def load_config(config_path: Path | None = None) -> NavRadarConfig:
