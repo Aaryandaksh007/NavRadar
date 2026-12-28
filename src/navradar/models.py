@@ -1,10 +1,29 @@
 """Core immutable data models shared across NavRadar."""
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
+
+_SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def replace_undecodable(text: str) -> str:
+    """Replace the parts of a file name that are not valid UTF-8.
+
+    Python represents them as surrogates, which cannot be printed or encoded.
+    """
+    return _SURROGATES.sub("\N{REPLACEMENT CHARACTER}", text)
+
+
+# A path that always serializes, even if its name is not valid UTF-8.
+SerializablePath = Annotated[
+    Path,
+    PlainSerializer(lambda path: replace_undecodable(str(path)), return_type=str, when_used="json"),
+]
 
 
 class RepoState(StrEnum):
@@ -62,7 +81,7 @@ class RepoInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     name: str
-    path: Path
+    path: SerializablePath
     git: GitStatus
     disk: DiskUsage
     health: HealthCheck
@@ -73,7 +92,7 @@ class RepoInfo(BaseModel):
 class ScanSummary(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    roots: list[Path]
+    roots: list[SerializablePath]
     repos: list[RepoInfo]
     total_repos: int
     dirty_repos: int
